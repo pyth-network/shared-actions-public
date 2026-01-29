@@ -33,9 +33,12 @@ jobs:
           PR_DATA=$(gh pr view $PR --repo $REPO --json author,body,commits,reviews)
 
           # 2. Only enforce when Devin is the PR author
+          echo "author.login=$(gh pr view $PR --repo $REPO --json author --jq '.author.login')"
+          echo "author.is_bot=$(gh pr view $PR --repo $REPO --json author --jq '.author.is_bot')"
+          echo "reviews.total=$(gh pr view $PR --repo $REPO --json reviews --jq '.reviews | length')"
           IS_BOT_AUTHOR=$(
             echo "$PR_DATA" | jq '
-              (.author.login == "devin-ai-integration[bot]")
+              (.author.login | endswith("[bot]"))
               or (.author.login == "app/devin-ai-integration")
               or (.author.is_bot == true)
             '
@@ -47,15 +50,15 @@ jobs:
           fi
 
           # 3. Filter for human approvals only
-          APPROVERS=$(
+          COUNT=$(
             echo "$PR_DATA" | jq -r '
               [.reviews[] | select(.state=="APPROVED" and (.author.login | endswith("[bot]") | not))]
               | map(.author.login)
               | unique
-              | .[]
+              | length
             '
           )
-          COUNT=$(echo "$APPROVERS" | grep -v '^$' | wc -l || echo 0)
+          echo "approvals.human_unique=$COUNT"
 
           # 4. Enforcement Logic
           if [ "$COUNT" -lt 2 ]; then
