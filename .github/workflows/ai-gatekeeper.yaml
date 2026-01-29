@@ -32,55 +32,38 @@ jobs:
           # 1. Fetch PR Data
           PR_DATA=$(gh pr view $PR --repo $REPO --json author,body,commits,reviews)
 
-          # 2. Check if Devin is involved
+          # 2. Only enforce when Devin is the PR author
           IS_BOT_PR=$(echo "$PR_DATA" | jq '.author.login == "devin-ai-integration[bot]"')
-          HAS_BOT_COMMITS=$(echo "$PR_DATA" | jq '[.commits[].authors[].login] | contains(["devin-ai-integration[bot]"])')
 
-          if [ "$IS_BOT_PR" != "true" ] && [ "$HAS_BOT_COMMITS" != "true" ]; then
-            echo "✅ Not a Devin-generated PR. Skipping check."
+          if [ "$IS_BOT_PR" != "true" ]; then
+            echo "✅ Not a Devin-authored PR. Skipping check."
             exit 0
           fi
 
-          # 3. Extract Requester (@handle)
-          REQUESTER=$(echo "$PR_DATA" | jq -r '.body' | grep -oP 'Requested by:.*?\(@\K[\w-]+(?=\))' || echo "")
-          echo "requester=$REQUESTER" >> $GITHUB_OUTPUT
-
-          # 4. Filter for human approvals only
-          APPROVERS=$(echo "$PR_DATA" | jq -r '[.reviews[] | select(.state=="APPROVED" and (.author.login | endswith("[bot]") | not))] | map(.author.login) | unique | .[]')
+          # 3. Filter for human approvals only
+          APPROVERS=$(
+            echo "$PR_DATA" | jq -r '
+              [.reviews[] | select(.state=="APPROVED" and (.author.login | endswith("[bot]") | not))]
+              | map(.author.login)
+              | unique
+              | .[]
+            '
+          )
           COUNT=$(echo "$APPROVERS" | grep -v '^$' | wc -l || echo 0)
 
-          # 5. Enforcement Logic
-          if [ -n "$REQUESTER" ]; then
-            echo "🔍 Requester found: @$REQUESTER"
-            for USER in $APPROVERS; do
-              if [ "$USER" == "$REQUESTER" ]; then
-                if [ "$COUNT" -eq 1 ]; then
-                  echo "❌ FAIL: @$USER is the requester and cannot be the sole approver."
-                  echo "reason=sole_approver" >> $GITHUB_OUTPUT
-                  exit 1
-                fi
-              fi
-            done
-          else
-            if [ "$COUNT" -lt 2 ]; then
-              echo "❌ FAIL: Requester unknown. 2 human approvals required."
-              echo "reason=unknown_requester" >> $GITHUB_OUTPUT
-              exit 1
-            fi
+          # 4. Enforcement Logic
+          if [ "$COUNT" -lt 2 ]; then
+            echo "❌ FAIL: 2 human approvals required for Devin-authored PRs."
+            exit 1
           fi
           echo "✅ Security requirements satisfied."
 
       - name: Post Security Comment
         if: failure()
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
-          REASON: ${{ steps.check.outputs.reason }}
-          USER: ${{ steps.check.outputs.requester }}
         run: |
-          if [ "$REASON" = "sole_approver" ]; then
-            MSG="⚠️ **Review Required**: @$USER, you requested this AI work. A different human must also approve it."
-          else
-            MSG="⚠️ **Review Required**: Requester handle not found. **2 different human approvals** are required for AI-generated code."
-          fi
+          MSG="⚠️ **Review Required**: 2 different **human** approvals are required for Devin-authored PRs."
           gh pr comment $PR --body "$MSG"
