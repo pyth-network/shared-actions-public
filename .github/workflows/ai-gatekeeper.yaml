@@ -18,7 +18,8 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
         run: |
           # 1. Identify if Devin is the author of any commits in this PR
-          IS_DEVIN_PR=$(gh pr view $PR --json commits --jq '.commits[] | select(.author.login == "devin-ai-integration[bot]")' | wc -l)
+          # Note: gh pr view returns commits with "authors" array (plural), not "author" object
+          IS_DEVIN_PR=$(gh pr view $PR --json commits --jq '[.commits[].authors[].login] | map(select(. == "devin-ai-integration[bot]")) | length')
 
           if [ "$IS_DEVIN_PR" -eq 0 ]; then
             echo "✅ Not a Devin-generated PR. Skipping proxy check."
