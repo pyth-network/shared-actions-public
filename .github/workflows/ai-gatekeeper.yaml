@@ -1,0 +1,42 @@
+name: Proxy Approval Gatekeeper
+
+on:
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  pull_request:
+    types: [opened, edited, synchronize]
+
+jobs:
+  enforce-four-eyes:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify Reviewer Identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          # 1. Fetch PR body and identify the Requester from Devin's text
+          # This regex looks for the handle inside the parentheses: (@username)
+          REQUESTER=$(gh pr view "$PR_URL" --json body --jq '.body' | grep -oP 'Requested by:.*?\(@\K[\w-]+(?=\))')
+
+          if [ -z "$REQUESTER" ]; then
+            echo "✅ No human requester identified in the Devin PR body. Skipping check."
+            exit 0
+          fi
+
+          echo "Found Requester: @$REQUESTER"
+
+          # 2. Get the list of users who have APPROVED the PR
+          # We use jq to get a unique list of usernames with an "APPROVED" state
+          APPROVERS=$(gh pr view "$PR_URL" --json reviews --jq '.reviews[] | select(.state=="APPROVED") | .author.login' | sort -u)
+
+          # 3. Check if the Requester is in the list of Approvers
+          for APPROVER in $APPROVERS; do
+            if [ "$APPROVER" == "$REQUESTER" ]; then
+              echo "❌ Rule violation: @$APPROVER requested this AI PR and cannot approve it."
+              echo "A different human must review and approve these changes."
+              exit 1
+            fi
+          done
+
+          echo "✅ Validation passed: No self-approval via AI proxy detected."
