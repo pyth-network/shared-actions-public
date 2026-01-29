@@ -9,6 +9,9 @@ jobs:
   enforce-human-review:
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
       - name: Analyze Authorship and Approvals
         env:
           GH_TOKEN: ${{ github.token }}
