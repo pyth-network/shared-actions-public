@@ -37,20 +37,40 @@ jobs:
           # 4. Logic Enforcement
           if [ -n "$REQUESTER_HANDLE" ]; then
             echo "🔍 Requester identified as @$REQUESTER_HANDLE"
+            # Check if requester is in the approvers list
+            REQUESTER_IS_APPROVER=false
             for USER in $APPROVERS; do
               if [ "$USER" == "$REQUESTER_HANDLE" ]; then
-                echo "❌ SECURITY VIOLATION: @$USER requested this AI work and cannot be the sole approver."
-                gh pr comment $PR --body "$(cat <<EOF
+                REQUESTER_IS_APPROVER=true
+                break
+              fi
+            done
+
+            # Count approvers excluding the requester
+            OTHER_APPROVER_COUNT=0
+            for USER in $APPROVERS; do
+              if [ "$USER" != "$REQUESTER_HANDLE" ]; then
+                OTHER_APPROVER_COUNT=$((OTHER_APPROVER_COUNT + 1))
+              fi
+            done
+
+            # Fail only if requester approved AND there are no other approvers
+            if [ "$REQUESTER_IS_APPROVER" = true ] && [ "$OTHER_APPROVER_COUNT" -eq 0 ]; then
+              echo "❌ SECURITY VIOLATION: @$REQUESTER_HANDLE requested this AI work and cannot be the sole approver."
+              gh pr comment $PR --body "$(cat <<EOF
           **Review Required**
 
-          @$USER, you requested this AI-generated PR and cannot be the sole approver. Please add another reviewer (not yourself) to approve this PR before it can be merged.
+          @$REQUESTER_HANDLE, you requested this AI-generated PR and cannot be the sole approver. Please add another reviewer (not yourself) to approve this PR before it can be merged.
 
           This is a security measure to ensure AI-generated code is reviewed by someone other than the person who requested it.
           EOF
           )"
-                exit 1
-              fi
-            done
+              exit 1
+            fi
+
+            if [ "$REQUESTER_IS_APPROVER" = true ] && [ "$OTHER_APPROVER_COUNT" -gt 0 ]; then
+              echo "✅ Requester @$REQUESTER_HANDLE approved, but there are $OTHER_APPROVER_COUNT other approver(s). Passing."
+            fi
           else
             # FALLBACK: If we know Devin did the work but don't know who asked for it
             echo "⚠️ Devin PR detected, but no GitHub handle found in 'Requested by' line."
