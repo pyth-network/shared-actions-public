@@ -33,9 +33,15 @@ jobs:
           PR_DATA=$(gh pr view $PR --repo $REPO --json author,body,commits,reviews)
 
           # 2. Only enforce when Devin is the PR author
-          IS_BOT_PR=$(echo "$PR_DATA" | jq '.author.login == "devin-ai-integration[bot]"')
+          IS_BOT_AUTHOR=$(
+            echo "$PR_DATA" | jq '
+              (.author.login == "devin-ai-integration[bot]")
+              or (.author.login == "app/devin-ai-integration")
+              or (.author.is_bot == true)
+            '
+          )
 
-          if [ "$IS_BOT_PR" != "true" ]; then
+          if [ "$IS_BOT_AUTHOR" != "true" ]; then
             echo "✅ Not a Devin-authored PR. Skipping check."
             exit 0
           fi
