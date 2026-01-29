@@ -4,9 +4,8 @@ on:
     types: [opened, edited, synchronize, reopened]
   pull_request_review:
     types: [submitted, edited, dismissed]
-  workflow_dispatch: # Allows manual override/refresh
+  workflow_dispatch:
 
-# Prevents multiple runs from clobbering each other
 concurrency:
   group: gatekeeper-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
@@ -22,63 +21,58 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
         run: |
-          # 1. Detect Devin authorship
-          PR_DATA=$(gh pr view $PR --repo $REPO --json author,commits)
+          # 1. Fetch PR Data
+          PR_DATA=$(gh pr view $PR --repo $REPO --json author,body,commits,reviews)
+
+          # 2. Check if Devin is involved
           IS_BOT_PR=$(echo "$PR_DATA" | jq '.author.login == "devin-ai-integration[bot]"')
           HAS_BOT_COMMITS=$(echo "$PR_DATA" | jq '[.commits[].authors[].login] | contains(["devin-ai-integration[bot]"])')
 
           if [ "$IS_BOT_PR" != "true" ] && [ "$HAS_BOT_COMMITS" != "true" ]; then
-            echo "✅ Human-authored PR. Skipping proxy check."
+            echo "✅ Not a Devin-generated PR. Skipping check."
             exit 0
           fi
 
-          # 2. Identification logic
-          PR_BODY=$(gh pr view $PR --repo $REPO --json body --jq '.body')
-          # Regex for (@username)
-          REQUESTER=$(echo "$PR_BODY" | grep -oP 'Requested by:.*?\(@\K[\w-]+(?=\))' || echo "")
+          # 3. Extract Requester (@handle)
+          REQUESTER=$(echo "$PR_DATA" | jq -r '.body' | grep -oP 'Requested by:.*?\(@\K[\w-]+(?=\))' || echo "")
+          echo "requester=$REQUESTER" >> $GITHUB_OUTPUT
 
-          # 3. Approval logic
-          # Get unique human approvers (filtering out bot accounts)
-          APPROVERS=$(gh pr view $PR --repo $REPO --json reviews \
-            --jq '[.reviews[] | select(.state=="APPROVED" and (.author.login | endswith("[bot]") | not))] | map(.author.login) | unique | .[]')
+          # 4. Filter for human approvals only
+          APPROVERS=$(echo "$PR_DATA" | jq -r '[.reviews[] | select(.state=="APPROVED" and (.author.login | endswith("[bot]") | not))] | map(.author.login) | unique | .[]')
+          COUNT=$(echo "$APPROVERS" | grep -v '^$' | wc -l || echo 0)
 
-          APPROVER_COUNT=$(echo "$APPROVERS" | grep -v '^$' | wc -l || echo 0)
-
+          # 5. Enforcement Logic
           if [ -n "$REQUESTER" ]; then
-            echo "🔍 Requester identified as @$REQUESTER"
-
-            # Check if requester is in the approver list
+            echo "🔍 Requester found: @$REQUESTER"
             for USER in $APPROVERS; do
               if [ "$USER" == "$REQUESTER" ]; then
-                # Only fail if they are the ONLY approver
-                if [ "$APPROVER_COUNT" -eq 1 ]; then
-                  echo "❌ ERROR: @$REQUESTER cannot be the sole approver for their own AI request."
+                if [ "$COUNT" -eq 1 ]; then
+                  echo "❌ FAIL: @$USER is the requester and cannot be the sole approver."
                   echo "reason=sole_approver" >> $GITHUB_OUTPUT
                   exit 1
                 fi
               fi
             done
           else
-            # Missing metadata fallback
-            if [ "$APPROVER_COUNT" -lt 2 ]; then
-              echo "❌ ERROR: Metadata missing. Need 2 different human approvals."
-              echo "reason=no_metadata" >> $GITHUB_OUTPUT
+            if [ "$COUNT" -lt 2 ]; then
+              echo "❌ FAIL: Requester unknown. 2 human approvals required."
+              echo "reason=unknown_requester" >> $GITHUB_OUTPUT
               exit 1
             fi
           fi
-          echo "✅ Validation passed: No self-approval via AI proxy detected."
+          echo "✅ Security requirements satisfied."
 
-      - name: Post comment requesting additional review
+      - name: Post Security Comment
         if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
           REASON: ${{ steps.check.outputs.reason }}
-          REQ: ${{ steps.check.outputs.requester_handle }}
+          USER: ${{ steps.check.outputs.requester }}
         run: |
           if [ "$REASON" = "sole_approver" ]; then
-            msg="⚠️ **Security Gate**: You requested this AI PR and cannot be the sole reviewer. Please ask a teammate to approve."
+            MSG="⚠️ **Review Required**: @$USER, you requested this AI work. A different human must also approve it."
           else
-            msg="⚠️ **Security Gate**: Requester handle not found. 2 human approvals required for AI PRs."
+            MSG="⚠️ **Review Required**: Requester handle not found. **2 different human approvals** are required for AI-generated code."
           fi
-          gh pr comment $PR --body "$msg"
+          gh pr comment $PR --body "$MSG"
