@@ -1,101 +1,78 @@
 name: Devin Proxy Gatekeeper
 on:
   pull_request:
-    types: [opened, edited, synchronize]
+    types: [opened, edited, synchronize, reopened]
   pull_request_review:
     types: [submitted, edited, dismissed]
+  workflow_dispatch:
+
+concurrency:
+  group: gatekeeper-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   enforce-human-review:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-
       - name: Analyze Authorship and Approvals
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
         run: |
-          # 1. Identify if Devin is the author of any commits in this PR
-          # Note: gh pr view returns commits with "authors" array (plural), not "author" object
-          IS_DEVIN_PR=$(gh pr view $PR --json commits --jq '[.commits[].authors[].login] | map(select(. == "devin-ai-integration[bot]")) | length')
+          # 1. Fetch PR Data
+          PR_DATA=$(gh pr view $PR --repo $REPO --json author,body,commits,reviews)
 
-          if [ "$IS_DEVIN_PR" -eq 0 ]; then
-            echo "✅ Not a Devin-generated PR. Skipping proxy check."
+          # 2. Check if Devin is involved
+          IS_BOT_PR=$(echo "$PR_DATA" | jq '.author.login == "devin-ai-integration[bot]"')
+          HAS_BOT_COMMITS=$(echo "$PR_DATA" | jq '[.commits[].authors[].login] | contains(["devin-ai-integration[bot]"])')
+
+          if [ "$IS_BOT_PR" != "true" ] && [ "$HAS_BOT_COMMITS" != "true" ]; then
+            echo "✅ Not a Devin-generated PR. Skipping check."
             exit 0
           fi
 
-          # 2. Attempt to extract the Requester's @handle from the body
-          PR_BODY=$(gh pr view $PR --json body --jq '.body')
-          REQUESTER_HANDLE=$(echo "$PR_BODY" | grep -oP 'Requested by:.*?\(@\K[\w-]+(?=\))' || echo "")
-          echo "requester_handle=$REQUESTER_HANDLE" >> $GITHUB_OUTPUT
+          # 3. Extract Requester (@handle)
+          REQUESTER=$(echo "$PR_DATA" | jq -r '.body' | grep -oP 'Requested by:.*?\(@\K[\w-]+(?=\))' || echo "")
+          echo "requester=$REQUESTER" >> $GITHUB_OUTPUT
 
-          # 3. Get list of unique human approvers
-          APPROVERS=$(gh pr view $PR --json reviews --jq '[.reviews[] | select(.state=="APPROVED") | .author.login] | unique | .[]')
-          APPROVER_COUNT=$(echo "$APPROVERS" | grep -v '^$' | wc -l)
+          # 4. Filter for human approvals only
+          APPROVERS=$(echo "$PR_DATA" | jq -r '[.reviews[] | select(.state=="APPROVED" and (.author.login | endswith("[bot]") | not))] | map(.author.login) | unique | .[]')
+          COUNT=$(echo "$APPROVERS" | grep -v '^$' | wc -l || echo 0)
 
-          # 4. Logic Enforcement
-          if [ -n "$REQUESTER_HANDLE" ]; then
-            echo "🔍 Requester identified as @$REQUESTER_HANDLE"
-            # Check if requester is in the approvers list
-            REQUESTER_IS_APPROVER=false
+          # 5. Enforcement Logic
+          if [ -n "$REQUESTER" ]; then
+            echo "🔍 Requester found: @$REQUESTER"
             for USER in $APPROVERS; do
-              if [ "$USER" == "$REQUESTER_HANDLE" ]; then
-                REQUESTER_IS_APPROVER=true
-                break
+              if [ "$USER" == "$REQUESTER" ]; then
+                if [ "$COUNT" -eq 1 ]; then
+                  echo "❌ FAIL: @$USER is the requester and cannot be the sole approver."
+                  echo "reason=sole_approver" >> $GITHUB_OUTPUT
+                  exit 1
+                fi
               fi
             done
-
-            # Count approvers excluding the requester
-            OTHER_APPROVER_COUNT=0
-            for USER in $APPROVERS; do
-              if [ "$USER" != "$REQUESTER_HANDLE" ]; then
-                OTHER_APPROVER_COUNT=$((OTHER_APPROVER_COUNT + 1))
-              fi
-            done
-
-            # Fail only if requester approved AND there are no other approvers
-            if [ "$REQUESTER_IS_APPROVER" = true ] && [ "$OTHER_APPROVER_COUNT" -eq 0 ]; then
-              echo "❌ SECURITY VIOLATION: @$REQUESTER_HANDLE requested this AI work and cannot be the sole approver."
-              echo "failure_reason=sole_approver" >> $GITHUB_OUTPUT
-              exit 1
-            fi
-
-            if [ "$REQUESTER_IS_APPROVER" = true ] && [ "$OTHER_APPROVER_COUNT" -gt 0 ]; then
-              echo "✅ Requester @$REQUESTER_HANDLE approved, but there are $OTHER_APPROVER_COUNT other approver(s). Passing."
-            fi
           else
-            # FALLBACK: If we know Devin did the work but don't know who asked for it
-            echo "⚠️ Devin PR detected, but no GitHub handle found in 'Requested by' line."
-            if [ "$APPROVER_COUNT" -lt 2 ]; then
-              echo "❌ IDENTITY UNCERTAINTY: Because the requester's handle is missing, we require at least TWO different human approvals."
-              echo "failure_reason=identity_uncertainty" >> $GITHUB_OUTPUT
+            if [ "$COUNT" -lt 2 ]; then
+              echo "❌ FAIL: Requester unknown. 2 human approvals required."
+              echo "reason=unknown_requester" >> $GITHUB_OUTPUT
               exit 1
             fi
           fi
+          echo "✅ Security requirements satisfied."
 
-          echo "✅ Validation passed: No self-approval via AI proxy detected."
-
-      - name: Post comment requesting additional review
+      - name: Post Security Comment
         if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
-          REQUESTER_HANDLE: ${{ steps.check.outputs.requester_handle }}
-          FAILURE_REASON: ${{ steps.check.outputs.failure_reason }}
+          REASON: ${{ steps.check.outputs.reason }}
+          USER: ${{ steps.check.outputs.requester }}
         run: |
-          if [ "$FAILURE_REASON" = "sole_approver" ]; then
-            gh pr comment $PR --body "**Review Required**
-
-          @$REQUESTER_HANDLE, you requested this AI-generated PR and cannot be the sole approver. Please add another reviewer (not yourself) to approve this PR before it can be merged.
-
-          This is a security measure to ensure AI-generated code is reviewed by someone other than the person who requested it."
-          elif [ "$FAILURE_REASON" = "identity_uncertainty" ]; then
-            gh pr comment $PR --body "**Additional Review Required**
-
-          This is an AI-generated PR, but the requester's GitHub handle could not be identified. As a security measure, at least **two different human approvals** are required before this PR can be merged.
-
-          Please add another reviewer to approve this PR."
+          if [ "$REASON" = "sole_approver" ]; then
+            MSG="⚠️ **Review Required**: @$USER, you requested this AI work. A different human must also approve it."
+          else
+            MSG="⚠️ **Review Required**: Requester handle not found. **2 different human approvals** are required for AI-generated code."
           fi
+          gh pr comment $PR --body "$MSG"
