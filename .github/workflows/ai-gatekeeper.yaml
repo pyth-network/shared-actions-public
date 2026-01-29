@@ -13,14 +13,14 @@ permissions:
 
 concurrency:
   group: gatekeeper-${{ github.event.pull_request.number || github.run_id }}
-    defaults:
-      run:
-        shell: bash
   cancel-in-progress: true
 
 jobs:
   enforce-human-review:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Analyze Authorship and Approvals
         id: check
