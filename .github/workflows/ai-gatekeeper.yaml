@@ -7,7 +7,7 @@ on:
     types: [opened, edited, synchronize]
 
 jobs:
-  enforce-four-eyes:
+  enforce-human-review:
     runs-on: ubuntu-latest
     steps:
       - name: Verify Reviewer Identity
