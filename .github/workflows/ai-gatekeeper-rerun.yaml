@@ -18,6 +18,7 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           REF: ${{ github.event.pull_request.head.ref }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
           REPO: ${{ github.repository }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
@@ -30,6 +31,13 @@ jobs:
                 | last
                 | .id // empty'
           )
+
+          if [ -z "$RUN_ID" ] && [ -n "$MERGE_SHA" ]; then
+            RUN_ID=$(
+              gh api "/repos/$REPO/actions/workflows/ai-gatekeeper.yaml/runs?event=pull_request&head_sha=$MERGE_SHA&per_page=1" \
+                --jq '.workflow_runs[0].id // empty'
+            )
+          fi
 
           if [ -n "$RUN_ID" ]; then
             echo "Re-running gatekeeper run $RUN_ID on $REPO"
