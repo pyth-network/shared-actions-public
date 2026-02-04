@@ -5,6 +5,7 @@ on:
 
 permissions:
   actions: write
+  checks: read
   pull-requests: read
 
 jobs:
@@ -29,32 +30,27 @@ jobs:
           echo "head_sha=$HEAD_SHA"
           echo "merge_sha=$MERGE_SHA"
 
-          # Prefer re-running the existing PR check so it stays attached to the PR.
-          RUNS_JSON=$(
-            gh api "/repos/$REPO/actions/workflows/ai-gatekeeper.yaml/runs?event=pull_request&per_page=50"
-          )
-          echo "runs.count=$(echo "$RUNS_JSON" | jq '.workflow_runs | length')"
-          echo "runs.ids_by_pr=$(echo "$RUNS_JSON" | jq -r '[.workflow_runs[] | select(.pull_requests | any(.number == '"$PR"')) | .id] | join(",")')"
-
-          RUN_ID=$(
-            echo "$RUNS_JSON" | jq -r '
-              .workflow_runs
-              | map(select(.pull_requests | any(.number == '"$PR"')))
-              | sort_by(.run_number)
-              | last
-              | .id // empty'
-          )
-
-          if [ -z "$RUN_ID" ] && [ -n "$MERGE_SHA" ]; then
-            MERGE_JSON=$(
-              gh api "/repos/$REPO/actions/workflows/ai-gatekeeper.yaml/runs?event=pull_request&head_sha=$MERGE_SHA&per_page=5"
+          # Prefer re-running the PR-attached check by merge SHA.
+          RUN_ID=""
+          if [ -n "$MERGE_SHA" ]; then
+            CHECK_JSON=$(
+              gh api "/repos/$REPO/commits/$MERGE_SHA/check-runs" \
+                -H "Accept: application/vnd.github+json"
             )
-            echo "merge_sha.matches=$(echo "$MERGE_JSON" | jq '.workflow_runs | length')"
-            RUN_ID=$(echo "$MERGE_JSON" | jq -r '.workflow_runs[0].id // empty')
+            echo "check_runs.count=$(echo "$CHECK_JSON" | jq '.total_count')"
+            echo "check_runs.names=$(echo "$CHECK_JSON" | jq -r '[.check_runs[].name] | join(\",\")')"
+
+            RUN_ID=$(
+              echo "$CHECK_JSON" | jq -r '
+                .check_runs[]
+                | select(.name == "Bot Proxy Gatekeeper")
+                | .id
+                ' | head -n1
+            )
           fi
 
           if [ -n "$RUN_ID" ]; then
-            echo "Re-running gatekeeper run $RUN_ID on $REPO"
+            echo "Re-running gatekeeper run $RUN_ID on $REPO (from merge SHA)"
             gh api -X POST "/repos/$REPO/actions/runs/$RUN_ID/rerun"
             exit 0
           fi
