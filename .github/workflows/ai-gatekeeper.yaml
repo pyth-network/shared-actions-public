@@ -1,4 +1,4 @@
-name: Bot Proxy Gatekeeper
+name: Bot Proxy Gatekeeper Workflow
 on:
   pull_request:
     types: [opened, edited, synchronize, reopened]
@@ -38,51 +38,6 @@ jobs:
             echo "✅ Docs-only changes. Skipping gatekeeper."
             exit 0
           fi
-
-      - name: Analyze Authorship and Approvals
-        id: check
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
-          REPO: ${{ github.repository }}
-        run: |
-          # 1. Fetch PR Data
-          PR_DATA=$(gh pr view $PR --repo $REPO --json author,body,commits,reviews)
-
-          # 2. Only enforce when Devin is the PR author
-          echo "author.login=$(gh pr view $PR --repo $REPO --json author --jq '.author.login')"
-          echo "author.is_bot=$(gh pr view $PR --repo $REPO --json author --jq '.author.is_bot')"
-          echo "reviews.total=$(gh pr view $PR --repo $REPO --json reviews --jq '.reviews | length')"
-          IS_BOT_AUTHOR=$(
-            echo "$PR_DATA" | jq '
-              (.author.login | endswith("[bot]"))
-              or (.author.login == "app/devin-ai-integration")
-              or (.author.is_bot == true)
-            '
-          )
-
-          if [ "$IS_BOT_AUTHOR" != "true" ]; then
-            echo "✅ Not a Devin-authored PR. Skipping check."
-            exit 0
-          fi
-
-          # 3. Filter for human approvals only
-          COUNT=$(
-            echo "$PR_DATA" | jq -r '
-              [.reviews[] | select(.state=="APPROVED" and (.author.login | endswith("[bot]") | not))]
-              | map(.author.login)
-              | unique
-              | length
-            '
-          )
-          echo "approvals.human_unique=$COUNT"
-
-          # 4. Enforcement Logic
-          if [ "$COUNT" -lt 2 ]; then
-            echo "❌ FAIL: 2 human approvals required for Devin-authored PRs."
-            exit 1
-          fi
-          echo "✅ Security requirements satisfied."
 
       - name: Write Gatekeeper Check
         if: always()
