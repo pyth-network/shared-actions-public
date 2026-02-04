@@ -1,0 +1,21 @@
+name: Bot Gatekeeper Rerun
+on:
+  pull_request_review:
+    types: [submitted]
+
+permissions:
+  actions: write
+  pull-requests: read
+
+jobs:
+  rerun:
+    if: ${{ github.event.review.state == 'approved' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Re-run gatekeeper on review change
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          REF: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh workflow run ai-gatekeeper.yaml --ref "$REF" -f pr="$PR"
