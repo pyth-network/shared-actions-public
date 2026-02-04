@@ -17,6 +17,28 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
           REF: ${{ github.event.pull_request.head.ref }}
-          REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REPO: ${{ github.repository }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
-          gh workflow run ai-gatekeeper.yaml --repo "$REPO" --ref "$REF" -f pr="$PR"
+          # Prefer re-running the existing PR check so it stays attached to the PR.
+          RUN_ID=$(
+            gh api "/repos/$REPO/actions/workflows/ai-gatekeeper.yaml/runs?head_sha=$HEAD_SHA&event=pull_request&per_page=1" \
+              --jq '.workflow_runs[0].id // empty'
+          )
+
+          if [ -n "$RUN_ID" ]; then
+            echo "Re-running gatekeeper run $RUN_ID on $REPO"
+            gh api -X POST "/repos/$REPO/actions/runs/$RUN_ID/rerun"
+            exit 0
+          fi
+
+          # Fallback: trigger a new run on the head branch (works only for same-repo PRs).
+          if [ "$HEAD_REPO" = "$REPO" ]; then
+            echo "No prior run found; dispatching new run on $REF"
+            gh workflow run ai-gatekeeper.yaml --repo "$REPO" --ref "$REF" -f pr="$PR"
+            exit 0
+          fi
+
+          echo "No prior run found and PR is from a fork; cannot dispatch in base repo."
+          exit 1
