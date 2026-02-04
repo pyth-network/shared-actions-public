@@ -1,9 +1,9 @@
 name: Bot Proxy Gatekeeper
 on:
   pull_request:
-    types: [opened, edited, synchronize, reopened]
+    types: [opened, synchronize, reopened, ready_for_review]
   pull_request_review:
-    types: [submitted, edited, dismissed]
+    types: [submitted, dismissed]
   workflow_dispatch:
 
 permissions:
@@ -35,6 +35,7 @@ jobs:
           if [ -z "${PR:-}" ]; then
             echo "conclusion=success" >> "$GITHUB_OUTPUT"
             printf 'summary=%s\n' "No PR context; skipping gatekeeper checks." >> "$GITHUB_OUTPUT"
+            echo "details=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -55,24 +56,65 @@ jobs:
           if [ "$IS_BOT_AUTHOR" != "true" ]; then
             echo "conclusion=success" >> "$GITHUB_OUTPUT"
             printf 'summary=%s\n' "Not a Devin-authored PR. Skipping human-review enforcement." >> "$GITHUB_OUTPUT"
+            echo "details=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          # 3. Filter for human approvals only
+          # 3. Reduce to latest review per human
+          LATEST_REVIEWS_JSON=$(
+            echo "$PR_DATA" | jq -c '
+              [
+                .reviews[]
+                | select(.author.login | endswith("[bot]") | not)
+                | {login: .author.login, state: .state, submittedAt: .submittedAt}
+              ]
+              | sort_by(.submittedAt)
+              | group_by(.login)
+              | map(.[-1])
+            '
+          )
+
+          APPROVERS=$(
+            echo "$LATEST_REVIEWS_JSON" | jq -r '
+              [.[] | select(.state=="APPROVED") | .login]
+              | unique
+              | join(", ")
+            '
+          )
           COUNT=$(
-            echo "$PR_DATA" | jq -r '
-              [.reviews[] | select(.state=="APPROVED" and (.author.login | endswith("[bot]") | not))]
-              | map(.author.login)
+            echo "$LATEST_REVIEWS_JSON" | jq -r '
+              [.[] | select(.state=="APPROVED") | .login]
               | unique
               | length
             '
           )
+          DETAILS=$(
+            echo "$LATEST_REVIEWS_JSON" | jq -r '
+              if length == 0 then
+                "No human reviews yet."
+              else
+                [.[] | "- @" + .login + ": " + .state] | join("\n")
+              end
+            '
+          )
+          MISSING=$((2 - COUNT))
+          if [ "$MISSING" -lt 0 ]; then
+            MISSING=0
+          fi
+
           echo "approvals.human_unique=$COUNT" >> "$GITHUB_OUTPUT"
+          echo "approvals.list=$APPROVERS" >> "$GITHUB_OUTPUT"
+          echo "approvals.missing=$MISSING" >> "$GITHUB_OUTPUT"
+          {
+            echo "details<<EOF"
+            echo "$DETAILS"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
           # 4. Enforcement Logic
           if [ "$COUNT" -lt 2 ]; then
             echo "conclusion=failure" >> "$GITHUB_OUTPUT"
-            printf 'summary=%s\n' "2 unique human approvals are required for Devin-authored PRs. Currently: $COUNT." >> "$GITHUB_OUTPUT"
+            printf 'summary=%s\n' "2 unique human approvals required. Current: $COUNT. Missing: $MISSING." >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "conclusion=success" >> "$GITHUB_OUTPUT"
@@ -86,6 +128,7 @@ jobs:
           HEAD_SHA: ${{ steps.evaluate.outputs.head_sha }}
           CONCLUSION: ${{ steps.evaluate.outputs.conclusion }}
           SUMMARY: ${{ steps.evaluate.outputs.summary }}
+          DETAILS: ${{ steps.evaluate.outputs.details }}
         run: |
           set -euo pipefail
           gh api --method POST "repos/$REPO/check-runs" \
@@ -94,7 +137,8 @@ jobs:
             -f status="completed" \
             -f conclusion="$CONCLUSION" \
             -f output[title]="Bot Proxy Gatekeeper (Human Review)" \
-            -f output[summary]="$SUMMARY"
+            -f output[summary]="$SUMMARY" \
+            -f output[text]="$DETAILS"
 
       - name: Post Security Comment
         if: steps.evaluate.outputs.conclusion == 'failure'
@@ -102,6 +146,27 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          APPROVERS: ${{ steps.evaluate.outputs.approvals.list }}
+          MISSING: ${{ steps.evaluate.outputs.approvals.missing }}
         run: |
-          MSG="⚠️ **Review Required**: A **human** is required to review bot PRs. 2 different human approvals are required before this PR can be merged."
-          gh pr comment $PR --body "$MSG"
+          set -euo pipefail
+          MARKER="<!-- bot-proxy-gatekeeper-comment -->"
+          APPROVER_LINE="Current approvals: ${APPROVERS:-none}"
+          MSG=$(printf "%s\n%s\n\n**%s**\n**Missing:** %s" \
+            "$MARKER" \
+            "⚠️ **Review Required**: A **human** is required to review bot PRs. 2 different human approvals are required before this PR can be merged." \
+            "$APPROVER_LINE" \
+            "$MISSING")
+
+          COMMENT_ID=$(
+            gh api "repos/$REPO/issues/$PR/comments" \
+              --jq ".[] | select(.body | contains(\"$MARKER\")) | .id" \
+              | head -n 1
+          )
+
+          if [ -n "${COMMENT_ID:-}" ]; then
+            gh api --method PATCH "repos/$REPO/issues/comments/$COMMENT_ID" -f body="$MSG"
+          else
+            gh pr comment "$PR" --repo "$REPO" --body "$MSG"
+          fi
