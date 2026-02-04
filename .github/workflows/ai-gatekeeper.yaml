@@ -10,6 +10,7 @@ permissions:
   contents: read
   pull-requests: read
   issues: write
+  checks: write
 
 concurrency:
   group: gatekeeper-${{ github.event.pull_request.number || github.run_id }}
@@ -23,19 +24,26 @@ jobs:
         shell: bash
     steps:
       - name: Analyze Authorship and Approvals
-        id: check
+        id: evaluate
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
+
+          if [ -z "${PR:-}" ]; then
+            echo "conclusion=success" >> "$GITHUB_OUTPUT"
+            printf 'summary=%s\n' "No PR context; skipping gatekeeper checks." >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           # 1. Fetch PR Data
-          PR_DATA=$(gh pr view $PR --repo $REPO --json author,body,commits,reviews)
+          PR_DATA=$(gh pr view "$PR" --repo "$REPO" --json author,body,commits,reviews,headRefOid)
+          HEAD_SHA=$(echo "$PR_DATA" | jq -r '.headRefOid')
+          echo "head_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
 
           # 2. Only enforce when Devin is the PR author
-          echo "author.login=$(gh pr view $PR --repo $REPO --json author --jq '.author.login')"
-          echo "author.is_bot=$(gh pr view $PR --repo $REPO --json author --jq '.author.is_bot')"
-          echo "reviews.total=$(gh pr view $PR --repo $REPO --json reviews --jq '.reviews | length')"
           IS_BOT_AUTHOR=$(
             echo "$PR_DATA" | jq '
               (.author.login | endswith("[bot]"))
@@ -45,7 +53,8 @@ jobs:
           )
 
           if [ "$IS_BOT_AUTHOR" != "true" ]; then
-            echo "✅ Not a Devin-authored PR. Skipping check."
+            echo "conclusion=success" >> "$GITHUB_OUTPUT"
+            printf 'summary=%s\n' "Not a Devin-authored PR. Skipping human-review enforcement." >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -58,17 +67,37 @@ jobs:
               | length
             '
           )
-          echo "approvals.human_unique=$COUNT"
+          echo "approvals.human_unique=$COUNT" >> "$GITHUB_OUTPUT"
 
           # 4. Enforcement Logic
           if [ "$COUNT" -lt 2 ]; then
-            echo "❌ FAIL: 2 human approvals required for Devin-authored PRs."
-            exit 1
+            echo "conclusion=failure" >> "$GITHUB_OUTPUT"
+            printf 'summary=%s\n' "2 unique human approvals are required for Devin-authored PRs. Currently: $COUNT." >> "$GITHUB_OUTPUT"
+            exit 0
           fi
-          echo "✅ Security requirements satisfied."
+          echo "conclusion=success" >> "$GITHUB_OUTPUT"
+          printf 'summary=%s\n' "Security requirements satisfied. Unique human approvals: $COUNT." >> "$GITHUB_OUTPUT"
+
+      - name: Publish Gatekeeper Check
+        if: steps.evaluate.outputs.head_sha != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ steps.evaluate.outputs.head_sha }}
+          CONCLUSION: ${{ steps.evaluate.outputs.conclusion }}
+          SUMMARY: ${{ steps.evaluate.outputs.summary }}
+        run: |
+          set -euo pipefail
+          gh api --method POST "repos/$REPO/check-runs" \
+            -f name="Bot Proxy Gatekeeper (Human Review)" \
+            -f head_sha="$HEAD_SHA" \
+            -f status="completed" \
+            -f conclusion="$CONCLUSION" \
+            -f output[title]="Bot Proxy Gatekeeper (Human Review)" \
+            -f output[summary]="$SUMMARY"
 
       - name: Post Security Comment
-        if: failure()
+        if: steps.evaluate.outputs.conclusion == 'failure'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
