@@ -5,7 +5,6 @@ on:
 
 permissions:
   actions: write
-  checks: read
   pull-requests: read
 
 jobs:
@@ -30,27 +29,27 @@ jobs:
           echo "head_sha=$HEAD_SHA"
           echo "merge_sha=$MERGE_SHA"
 
-          # Prefer re-running the PR-attached check by merge SHA.
-          RUN_ID=""
-          if [ -n "$MERGE_SHA" ]; then
-            CHECK_JSON=$(
-              gh api "/repos/$REPO/commits/$MERGE_SHA/check-runs" \
-                -H "Accept: application/vnd.github+json"
-            )
-            echo "check_runs.count=$(echo "$CHECK_JSON" | jq '.total_count')"
-            echo "check_runs.names=$(echo "$CHECK_JSON" | jq -r '[.check_runs[].name] | join(",")')"
+          # Prefer re-running the PR-attached workflow run.
+          RUNS_JSON=$(
+            gh api "/repos/$REPO/actions/workflows/ai-gatekeeper.yaml/runs?event=pull_request&per_page=50"
+          )
+          echo "runs.count=$(echo "$RUNS_JSON" | jq '.workflow_runs | length')"
+          echo "runs.sample=$(echo "$RUNS_JSON" | jq -r '[.workflow_runs[] | {id,head_branch,head_sha,event,display_title}] | .[:10] | @json')"
 
-            RUN_ID=$(
-              echo "$CHECK_JSON" | jq -r '
-                .check_runs[]
-                | select(.name == "Bot Proxy Gatekeeper")
-                | .id
-                ' | head -n1
-            )
-          fi
+          RUN_ID=$(
+            echo "$RUNS_JSON" | jq -r '
+              .workflow_runs
+              | map(select(.event=="pull_request"))
+              | (map(select(.head_sha=="'"$MERGE_SHA"'"))
+                 + map(select(.head_sha=="'"$HEAD_SHA"'"))
+                 + map(select(.head_branch=="refs/pull/'"$PR"'/merge")))
+              | map(.id)
+              | .[0] // empty
+            '
+          )
 
           if [ -n "$RUN_ID" ]; then
-            echo "Re-running gatekeeper run $RUN_ID on $REPO (from merge SHA)"
+            echo "Re-running gatekeeper run $RUN_ID on $REPO"
             gh api -X POST "/repos/$REPO/actions/runs/$RUN_ID/rerun"
             exit 0
           fi
