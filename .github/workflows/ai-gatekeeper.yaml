@@ -153,11 +153,11 @@ jobs:
           set -euo pipefail
           MARKER="<!-- bot-proxy-gatekeeper-comment -->"
           APPROVER_LINE="Current approvals: ${APPROVERS:-none}"
-          MSG="$MARKER
-⚠️ **Review Required**: A **human** is required to review bot PRs. 2 different human approvals are required before this PR can be merged.
-
-**$APPROVER_LINE**
-**Missing:** $MISSING"
+          MSG=$(printf "%s\n%s\n\n**%s**\n**Missing:** %s" \
+            "$MARKER" \
+            "⚠️ **Review Required**: A **human** is required to review bot PRs. 2 different human approvals are required before this PR can be merged." \
+            "$APPROVER_LINE" \
+            "$MISSING")
 
           COMMENT_ID=$(
             gh api "repos/$REPO/issues/$PR/comments" \
