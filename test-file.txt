@@ -1,1 +1,4 @@
 This is a test file for PR testing purposes.
+
+Additional text added to demonstrate updating the PR.
+This file can be safely deleted after testing is complete.
