@@ -2,17 +2,13 @@ name: Bot Proxy Gatekeeper
 on:
   pull_request:
     types: [opened, edited, synchronize, reopened]
-  workflow_dispatch:
-    inputs:
-      pr:
-        description: "PR number"
-        required: true
-        type: string
+  pull_request_review:
+    types: [submitted, edited, dismissed]
 
 permissions:
   contents: read
   pull-requests: read
-  issues: write
+  checks: write
 
 concurrency:
   group: gatekeeper-${{ github.event.pull_request.number || github.run_id }}
@@ -28,7 +24,7 @@ jobs:
       - name: Skip docs-only changes
         env:
           GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number || github.event.inputs.pr }}
+          PR: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
         run: |
           FILES=$(gh pr view "$PR" --repo "$REPO" --json files --jq '.files[].path')
@@ -47,7 +43,7 @@ jobs:
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number || github.event.inputs.pr }}
+          PR: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
         run: |
           # 1. Fetch PR Data
@@ -88,12 +84,45 @@ jobs:
           fi
           echo "✅ Security requirements satisfied."
 
-      - name: Post Security Comment
-        if: failure()
-        continue-on-error: true
+      - name: Write Gatekeeper Check
+        if: always()
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          MSG="⚠️ **Review Required**: A **human** is required to review bot PRs. 2 different human approvals are required before this PR can be merged."
-          gh pr comment $PR --body "$MSG"
+          PR_DATA=$(gh pr view "$PR" --repo "$REPO" --json author,reviews)
+
+          IS_BOT_AUTHOR=$(echo "$PR_DATA" | jq '
+            (.author.login | endswith("[bot]"))
+            or (.author.login == "app/devin-ai-integration")
+            or (.author.is_bot == true)
+          ')
+
+          HUMAN_APPROVALS=$(echo "$PR_DATA" | jq -r '
+            [.reviews[] | select(.state=="APPROVED" and (.author.login | endswith("[bot]") | not))]
+            | map(.author.login)
+            | unique
+            | length
+          ')
+
+          if [ "$IS_BOT_AUTHOR" != "true" ]; then
+            CONCLUSION="success"
+            SUMMARY="Not a bot-authored PR. Gatekeeper check passed."
+          elif [ "$HUMAN_APPROVALS" -lt 2 ]; then
+            CONCLUSION="failure"
+            SUMMARY="2 human approvals required for bot-authored PRs. Currently: $HUMAN_APPROVALS."
+          else
+            CONCLUSION="success"
+            SUMMARY="Security requirements satisfied."
+          fi
+
+          gh api -X POST "/repos/$REPO/check-runs" \
+            -H "Accept: application/vnd.github+json" \
+            -f name="Bot Proxy Gatekeeper" \
+            -f head_sha="$HEAD_SHA" \
+            -f status="completed" \
+            -f conclusion="$CONCLUSION" \
+            -f output.title="Bot Proxy Gatekeeper" \
+            -f output.summary="$SUMMARY"
