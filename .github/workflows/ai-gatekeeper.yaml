@@ -2,8 +2,6 @@ name: Bot Proxy Gatekeeper
 on:
   pull_request:
     types: [opened, edited, synchronize, reopened]
-  pull_request_review:
-    types: [submitted, edited, dismissed]
   workflow_dispatch:
     inputs:
       pr:
