@@ -38,7 +38,7 @@ jobs:
                 -H "Accept: application/vnd.github+json"
             )
             echo "check_runs.count=$(echo "$CHECK_JSON" | jq '.total_count')"
-            echo "check_runs.names=$(echo "$CHECK_JSON" | jq -r '[.check_runs[].name] | join(\",\")')"
+            echo "check_runs.names=$(echo "$CHECK_JSON" | jq -r '[.check_runs[].name] | join(",")')"
 
             RUN_ID=$(
               echo "$CHECK_JSON" | jq -r '
