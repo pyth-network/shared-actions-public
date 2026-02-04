@@ -29,20 +29,24 @@ jobs:
           echo "head_sha=$HEAD_SHA"
           echo "merge_sha=$MERGE_SHA"
 
-          # Prefer re-running the PR-attached workflow run.
+          WORKFLOW_ID=$(gh api "/repos/$REPO/actions/workflows/ai-gatekeeper.yaml" --jq '.id')
+          echo "workflow_id=$WORKFLOW_ID"
+
+          # Prefer re-running the PR-attached workflow run (repo-level runs filtered by branch).
           RUNS_JSON=$(
-            gh api "/repos/$REPO/actions/workflows/ai-gatekeeper.yaml/runs?event=pull_request&per_page=50"
+            gh api "/repos/$REPO/actions/runs?event=pull_request&per_page=50&branch=$REF"
           )
           echo "runs.count=$(echo "$RUNS_JSON" | jq '.workflow_runs | length')"
-          echo "runs.sample=$(echo "$RUNS_JSON" | jq -r '[.workflow_runs[] | {id,head_branch,head_sha,event,display_title}] | .[:10] | @json')"
+          echo "runs.sample=$(echo "$RUNS_JSON" | jq -r '[.workflow_runs[] | {id,name,workflow_id,head_branch,head_sha,event,display_title}] | .[:10] | @json')"
 
           RUN_ID=$(
             echo "$RUNS_JSON" | jq -r '
               .workflow_runs
               | map(select(.event=="pull_request"))
+              | map(select(.workflow_id=='"$WORKFLOW_ID"' or .name=="Bot Proxy Gatekeeper"))
               | (map(select(.head_sha=="'"$MERGE_SHA"'"))
                  + map(select(.head_sha=="'"$HEAD_SHA"'"))
-                 + map(select(.head_branch=="refs/pull/'"$PR"'/merge")))
+                 + .)
               | map(.id)
               | .[0] // empty
             '
