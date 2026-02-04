@@ -16,7 +16,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
-          REF: ${{ github.event.pull_request.head.sha }}
-          REPO: ${{ github.repository }}
+          REF: ${{ github.event.pull_request.head.ref }}
+          REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
           gh workflow run ai-gatekeeper.yaml --repo "$REPO" --ref "$REF" -f pr="$PR"
