@@ -22,21 +22,35 @@ jobs:
           REPO: ${{ github.repository }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
+          echo "repo=$REPO"
+          echo "pr=$PR"
+          echo "ref=$REF"
+          echo "head_repo=$HEAD_REPO"
+          echo "head_sha=$HEAD_SHA"
+          echo "merge_sha=$MERGE_SHA"
+
           # Prefer re-running the existing PR check so it stays attached to the PR.
+          RUNS_JSON=$(
+            gh api "/repos/$REPO/actions/workflows/ai-gatekeeper.yaml/runs?event=pull_request&per_page=50"
+          )
+          echo "runs.count=$(echo "$RUNS_JSON" | jq '.workflow_runs | length')"
+          echo "runs.ids_by_pr=$(echo "$RUNS_JSON" | jq -r '[.workflow_runs[] | select(.pull_requests | any(.number == '"$PR"')) | .id] | join(",")')"
+
           RUN_ID=$(
-            gh api "/repos/$REPO/actions/workflows/ai-gatekeeper.yaml/runs?event=pull_request&per_page=50" \
-              --jq '.workflow_runs
-                | map(select(.pull_requests | any(.number == '"$PR"')))
-                | sort_by(.run_number)
-                | last
-                | .id // empty'
+            echo "$RUNS_JSON" | jq -r '
+              .workflow_runs
+              | map(select(.pull_requests | any(.number == '"$PR"')))
+              | sort_by(.run_number)
+              | last
+              | .id // empty'
           )
 
           if [ -z "$RUN_ID" ] && [ -n "$MERGE_SHA" ]; then
-            RUN_ID=$(
-              gh api "/repos/$REPO/actions/workflows/ai-gatekeeper.yaml/runs?event=pull_request&head_sha=$MERGE_SHA&per_page=1" \
-                --jq '.workflow_runs[0].id // empty'
+            MERGE_JSON=$(
+              gh api "/repos/$REPO/actions/workflows/ai-gatekeeper.yaml/runs?event=pull_request&head_sha=$MERGE_SHA&per_page=5"
             )
+            echo "merge_sha.matches=$(echo "$MERGE_JSON" | jq '.workflow_runs | length')"
+            RUN_ID=$(echo "$MERGE_JSON" | jq -r '.workflow_runs[0].id // empty')
           fi
 
           if [ -n "$RUN_ID" ]; then
