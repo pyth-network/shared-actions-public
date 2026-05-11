@@ -19,6 +19,7 @@ concurrency:
 
 jobs:
   enforce-human-review:
+    name: Human Review
     runs-on: ubuntu-latest
     defaults:
       run:
