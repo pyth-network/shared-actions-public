@@ -1,12 +1,38 @@
 name: Bot Proxy Gatekeeper
+
+# Publishes the `Bot Proxy Gatekeeper (Human Review)` check run, which
+# org rulesets require before a PR can merge. Because it is required,
+# the one outcome this workflow must never produce is *no check at all*:
+# a missing required context looks identical to a workflow that was
+# never triggered, and the PR sits blocked with nothing to click. Every
+# design choice below follows from that.
+
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   pull_request_review:
     types: [submitted, dismissed]
   workflow_dispatch:
+    inputs:
+      pr:
+        description: PR number to re-evaluate.
+        type: string
+        required: true
+      exempt_paths:
+        description: Same as the `workflow_call` input of the same name.
+        type: string
+        required: false
+        default: ""
   workflow_call:
     inputs:
+      pr:
+        description: >-
+          PR number to evaluate, for callers with no `pull_request` event
+          context (a manual dispatch). Leave it empty to take the PR from
+          the event.
+        type: string
+        required: false
+        default: ""
       exempt_paths:
         description: >-
           Optional newline-separated list of regular expressions matched against
@@ -25,9 +51,14 @@ permissions:
   issues: write
   checks: write
 
+# Serialised per PR, never cancelled. A cancelled run publishes no check
+# run, so `cancel-in-progress: true` on a *required* check trades a few
+# seconds of runner time for a PR that stays blocked until somebody
+# pushes again. Reviews arriving in bursts (one `pull_request_review`
+# per comment) used to cancel each other several times a minute.
 concurrency:
-  group: gatekeeper-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
+  group: gatekeeper-${{ github.repository }}-${{ github.event.pull_request.number || github.event.inputs.pr || 'none' }}
+  cancel-in-progress: false
 
 jobs:
   enforce-human-review:
@@ -37,57 +68,205 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Analyze Authorship and Approvals
-        id: evaluate
+      - name: Evaluate and publish
         env:
           GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
+          EVENT_PR: ${{ github.event.pull_request.number }}
+          # The head sha straight from the event payload. This is the one
+          # sha available without an API call, so it is what lets the
+          # check be published even when every read below fails.
+          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          INPUT_PR: ${{ inputs.pr }}
           EXEMPT_PATHS: ${{ inputs.exempt_paths }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          set -euo pipefail
+          # No `-e`. Every failure below is handled where it happens,
+          # because aborting the step is what used to strand PRs.
+          set -uo pipefail
 
-          if [ -z "${PR:-}" ]; then
-            echo "conclusion=success" >> "$GITHUB_OUTPUT"
-            printf 'summary=%s\n' "No PR context; skipping gatekeeper checks." >> "$GITHUB_OUTPUT"
-            echo "details=" >> "$GITHUB_OUTPUT"
-            echo "is_bot=false" >> "$GITHUB_OUTPUT"
-            echo "exempt=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+          CHECK_NAME='Bot Proxy Gatekeeper (Human Review)'
+          REQUIRED_APPROVALS=2
+          WORK="$(mktemp -d)"
+          FAILED=0
 
-          # 1. Fetch PR Data
-          PR_DATA=$(gh pr view "$PR" --repo "$REPO" --json author,body,commits,reviews,headRefOid)
-          HEAD_SHA=$(echo "$PR_DATA" | jq -r '.headRefOid')
-          echo "head_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          # --- helpers ---------------------------------------------------
 
-          # 2. Only enforce when a known bot is the PR author
-          IS_BOT_AUTHOR=$(
-            echo "$PR_DATA" | jq '
-              (.author.login | endswith("[bot]"))
-              or (.author.login == "app/devin-ai-integration")
-              or (.author.login == "dl-bot-integrations")
+          # Retry a GitHub call a few times. Every read here is on the path
+          # to publishing a required check, so a single 5xx or secondary
+          # rate limit must not decide whether the check exists.
+          gh_retry() {
+            local attempt=1 rc=0
+            local out="$WORK/out.$$" err="$WORK/err.$$"
+            while :; do
+              # Not `if "$@"; then ... fi; rc=$?`: an `if` with no `else`
+              # is itself a success, so that spelling reports rc=0 for a
+              # failed call, and the caller then treats empty output as a
+              # valid answer. Here that meant a green gatekeeper check on
+              # a bot PR whenever the API hiccuped.
+              "$@" >"$out" 2>"$err"
+              rc=$?
+              if [ "$rc" -eq 0 ]; then
+                cat "$out"
+                return 0
+              fi
+              if [ "$attempt" -ge 4 ]; then
+                sed 's/^/gh: /' "$err" >&2
+                return "$rc"
+              fi
+              sleep $(( attempt * 5 ))
+              attempt=$(( attempt + 1 ))
+            done
+          }
+
+          # One check run. The payload goes through `jq`/`--input` rather
+          # than `-f output[summary]=...`: the summary carries arbitrary
+          # text, and the `-f key=value` form mangles anything with an `=`
+          # or a newline in it.
+          post_check() {
+            local sha="$1" status="$2" conclusion="$3" summary="$4" text="$5"
+            jq -n \
+              --arg name "$CHECK_NAME" \
+              --arg head_sha "$sha" \
+              --arg status "$status" \
+              --arg conclusion "$conclusion" \
+              --arg summary "${summary:0:60000}" \
+              --arg text "${text:0:60000}" \
+              --arg details_url "$RUN_URL" \
+              '{
+                 name: $name,
+                 head_sha: $head_sha,
+                 status: $status,
+                 details_url: $details_url,
+                 output: { title: $name, summary: $summary, text: $text }
+               }
+               + (if $conclusion == "" then {} else { conclusion: $conclusion } end)' \
+              > "$WORK/payload.json" || return 1
+            gh_retry gh api --method POST "repos/$REPO/check-runs" \
+              --input "$WORK/payload.json" >/dev/null
+          }
+
+          # Publish to every sha we believe could be the PR head.
+          #
+          # The old code took the head sha from `gh pr view --json
+          # headRefOid` alone and posted there. When that read raced a
+          # force-push the check landed on a commit that was no longer in
+          # the PR, the run went green, and the required context was never
+          # satisfied. Posting to the event's sha *and* the API's sha costs
+          # one extra call in the rare case they differ and makes that
+          # class impossible.
+          publish() {
+            local shas="$1" status="$2" conclusion="$3" summary="$4" text="$5"
+            local sha posted=0
+            for sha in $(printf '%s' "$shas" | tr ' ' '\n' | sed '/^$/d' | sort -u); do
+              if post_check "$sha" "$status" "$conclusion" "$summary" "$text"; then
+                posted=$(( posted + 1 ))
+                echo "published ${conclusion:-$status} on $sha"
+              else
+                echo "::warning::could not publish the gatekeeper check on $sha"
+              fi
+            done
+            [ "$posted" -gt 0 ]
+          }
+
+          upsert_comment() {
+            local pr="$1" body="$2" marker="<!-- bot-proxy-gatekeeper-comment -->"
+            local id
+            id="$(gh_retry gh api "repos/$REPO/issues/$pr/comments" --paginate \
+                    --jq ".[] | select(.body | contains(\"$marker\")) | .id" | head -n 1)"
+            if [ -n "${id:-}" ]; then
+              gh_retry gh api --method PATCH "repos/$REPO/issues/comments/$id" \
+                -f body="$body" >/dev/null
+            else
+              gh_retry gh api --method POST "repos/$REPO/issues/$pr/comments" \
+                -f body="$body" >/dev/null
+            fi
+          }
+
+          # --- one pull request ------------------------------------------
+
+          process_pr() {
+            local pr="$1" payload_sha="${2:-}"
+            local pr_data api_sha shas conclusion summary details
+            local is_bot exempt approvers count missing pr_files extra_patterns files_list
+
+            echo "::group::PR #$pr"
+
+            # Announce before anything that can fail. An in-progress
+            # required check still blocks the merge, but it says which run
+            # is deciding; a missing one says nothing at all.
+            if [ -n "$payload_sha" ]; then
+              post_check "$payload_sha" "in_progress" "" \
+                "Evaluating human review requirements." "" || true
+            fi
+
+            if ! pr_data="$(gh_retry gh pr view "$pr" --repo "$REPO" \
+                              --json author,reviews,headRefOid)" || [ -z "$pr_data" ]; then
+              publish "$payload_sha" "completed" "failure" \
+                "Could not read PR #$pr from the GitHub API. Re-run this workflow, or dispatch it manually with pr=$pr." \
+                "The gatekeeper could not reach the API after four attempts. This is a transient failure, not a review verdict." \
+                || true
+              FAILED=1
+              echo "::endgroup::"
+              return 1
+            fi
+
+            api_sha="$(printf '%s' "$pr_data" | jq -r '.headRefOid // ""')"
+            shas="$payload_sha $api_sha"
+            if [ -z "$(printf '%s' "$shas" | tr -d ' ')" ]; then
+              echo "::warning::PR #$pr has no resolvable head sha; skipping"
+              FAILED=1
+              echo "::endgroup::"
+              return 1
+            fi
+
+            # Only bot-authored PRs are enforced. Everything else gets a
+            # green check so the required context is always present.
+            #
+            # Fail closed: the green check is handed out only when the
+            # author is *known* to be human. An unreadable payload is a
+            # red check, never a pass.
+            is_bot="$(printf '%s' "$pr_data" | jq -r '
+              ((.author.login // "") | endswith("[bot]"))
+              or ((.author.login // "") == "app/devin-ai-integration")
+              or ((.author.login // "") == "dl-bot-integrations")
               or (.author.is_bot == true)
-            '
-          )
+            ' 2>/dev/null)"
 
-          if [ "$IS_BOT_AUTHOR" != "true" ]; then
-            echo "conclusion=success" >> "$GITHUB_OUTPUT"
-            printf 'summary=%s\n' "Not a bot-authored PR. Skipping human-review enforcement." >> "$GITHUB_OUTPUT"
-            echo "details=" >> "$GITHUB_OUTPUT"
-            echo "is_bot=false" >> "$GITHUB_OUTPUT"
-            echo "exempt=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "is_bot=true" >> "$GITHUB_OUTPUT"
+            if [ "$is_bot" != "true" ] && [ "$is_bot" != "false" ]; then
+              publish "$shas" "completed" "failure" \
+                "Could not determine the author of PR #$pr. Re-run this workflow, or dispatch it manually with pr=$pr." \
+                "The gatekeeper read the PR but could not classify its author, so it is refusing to pass the PR. This is a transient failure, not a review verdict." \
+                || true
+              FAILED=1
+              echo "::endgroup::"
+              return 1
+            fi
 
-          # 2b. Exempt changes skip additional approvals. A file is exempt when it
-          #     matches a built-in docs pattern or a caller-supplied `exempt_paths`
-          #     regex. A PR is exempt only when *every* changed file is exempt.
-          PR_FILES=$(gh api "repos/$REPO/pulls/$PR/files" --paginate)
-          EXTRA_PATTERNS=$(printf '%s' "${EXEMPT_PATHS:-}" | jq -R -s 'split("\n") | map(select(length > 0))')
-          EXEMPT=$(
-            echo "$PR_FILES" | jq --argjson extra "$EXTRA_PATTERNS" -r '
+            if [ "$is_bot" != "true" ]; then
+              publish "$shas" "completed" "success" \
+                "Not a bot-authored PR. Skipping human-review enforcement." "" || FAILED=1
+              echo "::endgroup::"
+              return 0
+            fi
+
+            # Exempt changes skip the extra approvals. A file is exempt
+            # when it matches a built-in docs pattern or a caller-supplied
+            # `exempt_paths` regex; the PR is exempt only when every
+            # changed file is.
+            if ! pr_files="$(gh_retry gh api "repos/$REPO/pulls/$pr/files" --paginate)"; then
+              publish "$shas" "completed" "failure" \
+                "Could not list the files of PR #$pr. Re-run this workflow, or dispatch it manually with pr=$pr." \
+                "The gatekeeper could not reach the API after four attempts. This is a transient failure, not a review verdict." \
+                || true
+              FAILED=1
+              echo "::endgroup::"
+              return 1
+            fi
+
+            extra_patterns="$(printf '%s' "${EXEMPT_PATHS:-}" \
+              | jq -R -s 'split("\n") | map(select(length > 0))')"
+            exempt="$(printf '%s' "$pr_files" | jq --argjson extra "$extra_patterns" -r '
               if length == 0 then
                 "false"
               else
@@ -98,146 +277,92 @@ jobs:
                   or any($extra[]; . as $p | $f | test($p))
                 )) | tostring
               end
-            '
-          )
+            ')"
 
-          if [ "$EXEMPT" = "true" ]; then
-            FILES_LIST=$(echo "$PR_FILES" | jq -r '[.[].filename] | map("- " + .) | join("\n")')
-            echo "exempt=true" >> "$GITHUB_OUTPUT"
-            echo "conclusion=success" >> "$GITHUB_OUTPUT"
-            printf 'summary=%s\n' "Exempt changes detected (docs or caller-exempted paths). Additional approvals are not required." >> "$GITHUB_OUTPUT"
-            {
-              echo "details<<EOF"
-              echo "Exempt files:"
-              echo "$FILES_LIST"
-              echo "EOF"
-            } >> "$GITHUB_OUTPUT"
-            echo "approvals_list=" >> "$GITHUB_OUTPUT"
-            echo "approvals_missing=0" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "exempt=false" >> "$GITHUB_OUTPUT"
+            if [ "$exempt" = "true" ]; then
+              files_list="$(printf '%s' "$pr_files" | jq -r '[.[].filename] | map("- " + .) | join("\n")')"
+              publish "$shas" "completed" "success" \
+                "Exempt changes detected (docs or caller-exempted paths). Additional approvals are not required." \
+                "$(printf 'Exempt files:\n%s' "$files_list")" || FAILED=1
+              upsert_comment "$pr" "$(printf '%s\n%s' \
+                '<!-- bot-proxy-gatekeeper-comment -->' \
+                '📝 **Exempt changes** (docs or exempted paths): additional approvals are not required.')" \
+                || echo "::warning::could not upsert the gatekeeper comment on #$pr"
+              echo "::endgroup::"
+              return 0
+            fi
 
-          # 3. Reduce to latest review per human
-          LATEST_REVIEWS_JSON=$(
-            echo "$PR_DATA" | jq -c '
+            # Latest *state-changing* review per human. `COMMENTED` is
+            # deliberately excluded: GitHub does not let a comment dismiss
+            # an approval, so neither may we. Folding it in meant an
+            # approver who then left a comment-only review silently stopped
+            # counting, and the check went red on a PR the UI showed as
+            # approved twice.
+            local latest
+            latest="$(printf '%s' "$pr_data" | jq -c '
               [
                 .reviews[]
-                | select(.author.login | endswith("[bot]") | not)
+                | select(((.author.login // "") | endswith("[bot]")) | not)
+                | select(.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED")
                 | {login: .author.login, state: .state, submittedAt: .submittedAt}
               ]
               | sort_by(.submittedAt)
               | group_by(.login)
               | map(.[-1])
-            '
-          )
+            ')"
 
-          APPROVERS=$(
-            echo "$LATEST_REVIEWS_JSON" | jq -r '
-              [.[] | select(.state=="APPROVED") | .login]
-              | unique
-              | join(", ")
-            '
-          )
-          COUNT=$(
-            echo "$LATEST_REVIEWS_JSON" | jq -r '
-              [.[] | select(.state=="APPROVED") | .login]
-              | unique
-              | length
-            '
-          )
-          DETAILS=$(
-            echo "$LATEST_REVIEWS_JSON" | jq -r '
+            approvers="$(printf '%s' "$latest" | jq -r '[.[] | select(.state=="APPROVED") | .login] | unique | join(", ")')"
+            count="$(printf '%s' "$latest" | jq -r '[.[] | select(.state=="APPROVED") | .login] | unique | length')"
+            details="$(printf '%s' "$latest" | jq -r '
               if length == 0 then
-                "No human reviews yet."
+                "No human approvals or change requests yet."
               else
                 [.[] | "- @" + .login + ": " + .state] | join("\n")
               end
-            '
-          )
-          MISSING=$((2 - COUNT))
-          if [ "$MISSING" -lt 0 ]; then
-            MISSING=0
+            ')"
+            missing=$(( REQUIRED_APPROVALS - count ))
+            [ "$missing" -lt 0 ] && missing=0
+
+            if [ "$count" -lt "$REQUIRED_APPROVALS" ]; then
+              conclusion=failure
+              summary="$REQUIRED_APPROVALS unique human approvals required. Current: $count. Missing: $missing."
+            else
+              conclusion=success
+              summary="Security requirements satisfied. Unique human approvals: $count."
+            fi
+
+            publish "$shas" "completed" "$conclusion" "$summary" "$details" || FAILED=1
+
+            local body
+            if [ "$conclusion" = "success" ]; then
+              body="$(printf '%s\n%s\n\n**%s**' \
+                '<!-- bot-proxy-gatekeeper-comment -->' \
+                "✅ **Review Requirements Satisfied**: $REQUIRED_APPROVALS different human approvals are present." \
+                "Current approvals: ${approvers:-none}")"
+            else
+              body="$(printf '%s\n%s\n\n**%s**\n**Missing:** %s' \
+                '<!-- bot-proxy-gatekeeper-comment -->' \
+                "⚠️ **Review Required**: A **human** is required to review bot PRs. $REQUIRED_APPROVALS different human approvals are required before this PR can be merged." \
+                "Current approvals: ${approvers:-none}" \
+                "$missing")"
+            fi
+            upsert_comment "$pr" "$body" \
+              || echo "::warning::could not upsert the gatekeeper comment on #$pr"
+
+            echo "::endgroup::"
+            return 0
+          }
+
+          # --- pick the target -------------------------------------------
+
+          TARGET_PR="${EVENT_PR:-}"
+          [ -n "$TARGET_PR" ] || TARGET_PR="${INPUT_PR:-}"
+
+          if [ -z "$TARGET_PR" ]; then
+            echo "::error::No pull request in context. Dispatch this workflow with \`pr\` set to the number to re-evaluate."
+            exit 1
           fi
 
-          echo "approvals.human_unique=$COUNT" >> "$GITHUB_OUTPUT"
-          echo "approvals_list=$APPROVERS" >> "$GITHUB_OUTPUT"
-          echo "approvals_missing=$MISSING" >> "$GITHUB_OUTPUT"
-          {
-            echo "details<<EOF"
-            echo "$DETAILS"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
+          process_pr "$TARGET_PR" "${EVENT_HEAD_SHA:-}"
 
-          # 4. Enforcement Logic
-          if [ "$COUNT" -lt 2 ]; then
-            echo "conclusion=failure" >> "$GITHUB_OUTPUT"
-            printf 'summary=%s\n' "2 unique human approvals required. Current: $COUNT. Missing: $MISSING." >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "conclusion=success" >> "$GITHUB_OUTPUT"
-          printf 'summary=%s\n' "Security requirements satisfied. Unique human approvals: $COUNT." >> "$GITHUB_OUTPUT"
-
-      - name: Publish Gatekeeper Check
-        if: steps.evaluate.outputs.head_sha != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          HEAD_SHA: ${{ steps.evaluate.outputs.head_sha }}
-          CONCLUSION: ${{ steps.evaluate.outputs.conclusion }}
-          SUMMARY: ${{ steps.evaluate.outputs.summary }}
-          DETAILS: ${{ steps.evaluate.outputs.details }}
-        run: |
-          set -euo pipefail
-          gh api --method POST "repos/$REPO/check-runs" \
-            -f name="Bot Proxy Gatekeeper (Human Review)" \
-            -f head_sha="$HEAD_SHA" \
-            -f status="completed" \
-            -f conclusion="$CONCLUSION" \
-            -f output[title]="Bot Proxy Gatekeeper (Human Review)" \
-            -f output[summary]="$SUMMARY" \
-            -f output[text]="$DETAILS"
-
-      - name: Post Security Comment
-        if: steps.evaluate.outputs.is_bot == 'true'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
-          REPO: ${{ github.repository }}
-          APPROVERS: ${{ steps.evaluate.outputs.approvals_list }}
-          MISSING: ${{ steps.evaluate.outputs.approvals_missing }}
-          CONCLUSION: ${{ steps.evaluate.outputs.conclusion }}
-          EXEMPT: ${{ steps.evaluate.outputs.exempt }}
-        run: |
-          set -euo pipefail
-          MARKER="<!-- bot-proxy-gatekeeper-comment -->"
-          APPROVER_LINE="Current approvals: ${APPROVERS:-none}"
-          if [ "$EXEMPT" = "true" ]; then
-            MSG=$(printf "%s\n%s" \
-              "$MARKER" \
-              "📝 **Exempt changes** (docs or exempted paths): additional approvals are not required.")
-          elif [ "$CONCLUSION" = "success" ]; then
-            MSG=$(printf "%s\n%s\n\n**%s**" \
-              "$MARKER" \
-              "✅ **Review Requirements Satisfied**: 2 different human approvals are present." \
-              "$APPROVER_LINE")
-          else
-            MSG=$(printf "%s\n%s\n\n**%s**\n**Missing:** %s" \
-              "$MARKER" \
-              "⚠️ **Review Required**: A **human** is required to review bot PRs. 2 different human approvals are required before this PR can be merged." \
-              "$APPROVER_LINE" \
-              "${MISSING:-2}")
-          fi
-
-          COMMENT_ID=$(
-            gh api "repos/$REPO/issues/$PR/comments" \
-              --jq ".[] | select(.body | contains(\"$MARKER\")) | .id" \
-              | head -n 1
-          )
-
-          if [ -n "${COMMENT_ID:-}" ]; then
-            gh api --method PATCH "repos/$REPO/issues/comments/$COMMENT_ID" -f body="$MSG"
-          else
-            gh api --method POST "repos/$REPO/issues/$PR/comments" -f body="$MSG"
-          fi
+          exit "$FAILED"
